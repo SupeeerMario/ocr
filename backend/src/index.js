@@ -363,30 +363,48 @@ app.use((err, req, res, next) => {
 const startServer = async () => {
   try {
     await ensureDirs();
-    
-    app.listen(PORT, () => {
-      logger.info(`Server is running on port ${PORT}`);
-      console.log(`Server is running on http://localhost:${PORT}`);
-      console.log(`Upload directory: ${UPLOAD_FOLDER}`);
-      console.log('Allowed origins:', process.env.ALLOWED_ORIGINS || 'All origins allowed');
-    });
-    
-    // Handle graceful shutdown
-    process.on('SIGTERM', () => {
-      logger.info('SIGTERM received. Shutting down gracefully');
-      process.exit(0);
-    });
-    
-    process.on('SIGINT', () => {
-      logger.info('SIGINT received. Shutting down gracefully');
-      process.exit(0);
-    });
-    
+
+    // Only start listening if running locally (not in serverless)
+    if (require.main === module) {
+      app.listen(PORT, () => {
+        logger.info(`Server is running on port ${PORT}`);
+        console.log(`Server is running on http://localhost:${PORT}`);
+        console.log(`Upload directory: ${UPLOAD_FOLDER}`);
+        console.log(
+          'Allowed origins:',
+          process.env.ALLOWED_ORIGINS || 'All origins allowed'
+        );
+      });
+
+      // Handle graceful shutdown (local only)
+      process.on('SIGTERM', () => {
+        logger.info('SIGTERM received. Shutting down gracefully');
+        process.exit(0);
+      });
+
+      process.on('SIGINT', () => {
+        logger.info('SIGINT received. Shutting down gracefully');
+        process.exit(0);
+      });
+    }
   } catch (error) {
     logger.error('Failed to start server:', error);
-    process.exit(1);
+    if (require.main === module) {
+      process.exit(1); // only exit if running locally
+    } else {
+      throw error; // let serverless handle it
+    }
   }
 };
+
+// Run server only if this file is executed directly (local dev)
+if (require.main === module) {
+  startServer();
+}
+
+// Export app for serverless
+module.exports = app;
+
 
 startServer();
 
