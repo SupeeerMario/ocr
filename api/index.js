@@ -1,6 +1,5 @@
-const app = require('../backend/index'); // adjust path if needed
+const app = require('../backend/index'); // import Express app
 const serverless = require('serverless-http');
 
-// Wrap Express in serverless
-module.exports = app;
-module.exports.handler = serverless(app);
+// Wrap Express app for Vercel
+module.exports = serverless(app);
