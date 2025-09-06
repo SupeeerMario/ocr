@@ -10,6 +10,8 @@ const multer = require('multer');
 const logger = require('./utils/logger');
 const { allowedFile, processPdf, processImage } = require('./utils/ocrProcessor');
 const officegen = require('officegen');
+const Job = require('./models/job');
+const { uploadFile } = require('./utils/cloudinary');
 
 // Initialize Express app
 const app = express();
@@ -75,6 +77,15 @@ app.get('/', (req, res) => {
 });
 
 // File upload endpoint
+
+
+// File upload endpoint
+// File upload endpoint
+// File upload endpoint
+// Upload endpoint
+// Upload endpoint
+// File upload endpoint
+// File upload endpoint with improved Cloudinary storage
 app.post('/api/v1/upload', upload.single('file'), async (req, res) => {
   try {
     if (!req.file) {
@@ -85,66 +96,217 @@ app.post('/api/v1/upload', upload.single('file'), async (req, res) => {
     }
 
     const jobId = uuidv4();
-    const resultFile = path.join(UPLOAD_FOLDER, `${jobId}.json`);
     const ext = path.extname(req.file.originalname).toLowerCase();
-    
-    logger.info(`Starting job ${jobId} for file: ${req.file.originalname}`);
-    
-    // Process the file asynchronously
+
+    logger.info(`📥 Incoming upload request...`);
+    logger.info(`✅ File received: ${JSON.stringify(req.file, null, 2)}`);
+    logger.info(`🆔 Generated jobId: ${jobId}, file extension: ${ext}`);
+    logger.info("📝 Creating DB entry...");
+
+    // ✅ Create DB entry
+    const job = await Job.create({
+      jobId,
+      status: "processing"
+    });
+
+    logger.info(`✅ DB entry created: ${JSON.stringify(job.toObject(), null, 2)}`);
+    logger.info(`⚙️ Processing job ${jobId}...`);
+
+    // Send immediate response
+    res.json({
+      jobId,
+      status: 'processing',
+      message: 'File uploaded and processing started',
+      statusUrl: `/api/v1/status/${jobId}`
+    });
+
+    // Process asynchronously
     (async () => {
       try {
         let results;
-        
+
         if (ext === '.pdf') {
-          logger.info(`Processing PDF: ${req.file.path}`);
+          logger.info("📄 Detected PDF, running processPdf...");
           results = await processPdf(req.file.path, UPLOAD_FOLDER, jobId);
         } else {
-          logger.info(`Processing image: ${req.file.path}`);
+          logger.info("🖼️ Detected image, running processImage...");
           results = await processImage(req.file.path);
         }
-        
-        // Save results to file
-        const resultData = {
-          status: 'completed',
-          job_id: jobId,
-          original_filename: req.file.originalname,
-          results,
-          processed_at: new Date().toISOString()
+
+        // ✅ Store OCR results as JSON
+        const jsonResults = {
+          jobId,
+          originalFilename: req.file.originalname,
+          processedAt: new Date(),
+          results: results
         };
-        
-        await fs.promises.writeFile(resultFile, JSON.stringify(resultData, null, 2));
-        logger.info(`Job ${jobId} completed successfully`);
-        
-        // Clean up the uploaded file after successful processing
-        await fs.promises.unlink(req.file.path).catch(err => {
-          logger.warn(`Could not delete temporary file ${req.file.path}:`, err);
+
+        // Save JSON results to temporary file
+        const tempJsonFile = path.join(UPLOAD_FOLDER, `${jobId}_results.json`);
+        await fs.promises.writeFile(tempJsonFile, JSON.stringify(jsonResults, null, 2));
+
+        // Upload JSON results to Cloudinary
+        const uploadedJson = await uploadFile(tempJsonFile, {
+          resource_type: 'raw',
+          public_id: `ocr_results_${jobId}`,
+          format: 'json'
         });
-        
+
+        logger.info(`✅ JSON results uploaded to Cloudinary: ${uploadedJson.secure_url}`);
+
+        // ✅ Generate DOCX file
+        const doc = officegen('docx');
+        doc.on('error', (err) => {
+          logger.error('❌ DOCX generation error:', err);
+        });
+
+        if (Array.isArray(results)) {
+          results.forEach((pageData, idx) => {
+            const pObj = doc.createP();
+
+            // Page header
+            pObj.addText(`--- Page ${pageData.page_number || idx + 1} ---`, { 
+              bold: true, font_size: 14, font_face: 'Arial'
+            });
+            pObj.addLineBreak();
+
+            const text = pageData.text || '';
+            const cleanedText = cleanArabicText(text);
+
+            if (cleanedText.trim()) {
+              cleanedText.split('\n').forEach(line => {
+                if (line.trim()) {
+                  pObj.addText(line.trim(), { font_size: 12, font_face: 'Arial' });
+                  pObj.addLineBreak();
+                }
+              });
+            } else {
+              pObj.addText('(لم يتم العثور على نص واضح في هذه الصفحة)', { 
+                font_size: 12, font_face: 'Arial', color: 'gray'
+              });
+              pObj.addLineBreak();
+            }
+
+            if (idx < results.length - 1) {
+              doc.putPageBreak();
+            }
+          });
+        }
+
+        const tempDocxFile = path.join(UPLOAD_FOLDER, `${jobId}.docx`);
+        const out = fs.createWriteStream(tempDocxFile);
+
+        out.on('close', async () => {
+          try {
+            // ✅ Upload DOCX to Cloudinary
+            const uploadedDocx = await uploadFile(tempDocxFile, {
+              resource_type: 'raw',
+              public_id: `ocr_document_${jobId}`,
+              format: 'docx'
+            });
+
+            logger.info(`✅ DOCX uploaded to Cloudinary: ${uploadedDocx.secure_url}`);
+
+            // ✅ CRITICAL FIX: Update MongoDB with explicit field names
+            console.log(`💾 Updating MongoDB for job: ${jobId}`);
+            console.log(`📄 JSON URL to save: ${uploadedJson.secure_url}`);
+            console.log(`📄 DOCX URL to save: ${uploadedDocx.secure_url}`);
+
+            const updateResult = await Job.updateOne(
+              { jobId: jobId },
+              { 
+                $set: {
+                  status: 'completed',
+                  resultUrl: uploadedJson.secure_url,
+                  docxUrl: uploadedDocx.secure_url
+                }
+              }
+            );
+
+            console.log(`💾 MongoDB update result:`, updateResult);
+
+            // ✅ Verify the update worked
+            const verifyJob = await Job.findOne({ jobId: jobId });
+            console.log(`🔍 Job after update:`, JSON.stringify(verifyJob, null, 2));
+
+            if (verifyJob && verifyJob.resultUrl && verifyJob.docxUrl) {
+              logger.info(`✅ Job ${jobId} completed and URLs stored successfully`);
+              logger.info(`📄 Stored JSON URL: ${verifyJob.resultUrl}`);
+              logger.info(`📄 Stored DOCX URL: ${verifyJob.docxUrl}`);
+            } else {
+              logger.error(`❌ URLs were not stored properly for job ${jobId}`);
+              console.error(`❌ Expected URLs but got:`, {
+                resultUrl: verifyJob?.resultUrl,
+                docxUrl: verifyJob?.docxUrl
+              });
+            }
+
+            // Cleanup temporary files
+            await fs.promises.unlink(req.file.path).catch(err => 
+              logger.warn(`Could not delete original file: ${err.message}`)
+            );
+            await fs.promises.unlink(tempJsonFile).catch(err => 
+              logger.warn(`Could not delete temp JSON file: ${err.message}`)
+            );
+            await fs.promises.unlink(tempDocxFile).catch(err => 
+              logger.warn(`Could not delete temp DOCX file: ${err.message}`)
+            );
+
+          } catch (err) {
+            logger.error(`❌ Error uploading files to Cloudinary for job ${jobId}:`, err);
+            console.error(`❌ Full error details:`, err);
+            
+            // Update job status to failed
+            await Job.updateOne(
+              { jobId: jobId }, 
+              { 
+                $set: {
+                  status: 'failed',
+                  error: `Cloudinary upload failed: ${err.message}`
+                }
+              }
+            );
+
+            // Cleanup on failure
+            await Promise.allSettled([
+              fs.promises.unlink(tempJsonFile),
+              fs.promises.unlink(tempDocxFile)
+            ]);
+          }
+        });
+
+        // Generate the DOCX file
+        doc.generate(out);
+
       } catch (error) {
-        logger.error(`Error processing file ${req.file.originalname}:`, error);
+        logger.error(`❌ Error processing job ${jobId}:`, error);
+        console.error(`❌ Processing error details:`, error);
         
-        // Save error to result file
-        const errorData = {
-          status: 'failed',
-          job_id: jobId,
-          error: error.message,
-          processed_at: new Date().toISOString()
-        };
-        
-        await fs.promises.writeFile(resultFile, JSON.stringify(errorData, null, 2))
-          .catch(err => logger.error('Failed to write error result:', err));
+        // Update job status to failed
+        await Job.updateOne(
+          { jobId: jobId }, 
+          { 
+            $set: {
+              status: 'failed',
+              error: error.message
+            }
+          }
+        );
+
+        // Cleanup original file on processing failure
+        await fs.promises.unlink(req.file.path).catch(() => {});
       }
     })();
-    
-    res.json({
-      job_id: jobId,
-      status: 'processing',
-      message: 'File uploaded and processing started',
-      status_url: `/api/v1/status/${jobId}`
-    });
-    
+
   } catch (error) {
     logger.error('Upload error:', error);
+    console.error('❌ Upload endpoint error:', error);
+    
+    // Cleanup uploaded file if there was an error
+    if (req.file && req.file.path) {
+      await fs.promises.unlink(req.file.path).catch(() => {});
+    }
+    
     res.status(500).json({ 
       status: 'error',
       error: error.message || 'Internal server error' 
@@ -152,27 +314,87 @@ app.post('/api/v1/upload', upload.single('file'), async (req, res) => {
   }
 });
 
-// Status check endpoint
+// ✅ Alternative approach - if the above doesn't work, try this method
+app.post('/api/v1/upload-alt', upload.single('file'), async (req, res) => {
+  // ... (same initial code until the MongoDB update part)
+  
+  // Alternative MongoDB update method:
+  try {
+    // Method 1: Direct field assignment
+    const jobToUpdate = await Job.findOne({ jobId: jobId });
+    if (jobToUpdate) {
+      jobToUpdate.status = 'completed';
+      jobToUpdate.resultUrl = uploadedJson.secure_url;
+      jobToUpdate.docxUrl = uploadedDocx.secure_url;
+      await jobToUpdate.save();
+      
+      console.log('✅ Job updated using direct assignment');
+    }
+  } catch (err) {
+    console.error('❌ Alternative update method failed:', err);
+  }
+});
+
+// ✅ Debug endpoint to check what's in the database
+app.get('/api/v1/debug/:jobId', async (req, res) => {
+  try {
+    const job = await Job.findOne({ jobId: req.params.jobId });
+    
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found' });
+    }
+
+    // Return raw database document
+    res.json({
+      message: 'Raw database document',
+      job: job.toObject(),
+      schema: {
+        jobId: typeof job.jobId,
+        status: typeof job.status,
+        resultUrl: typeof job.resultUrl,
+        docxUrl: typeof job.docxUrl,
+        createdAt: typeof job.createdAt
+      }
+    });
+
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+
+// ✅ Fixed status check endpoint
 app.get('/api/v1/status/:jobId', async (req, res) => {
   try {
-    const { jobId } = req.params;
-    const resultFile = path.join(UPLOAD_FOLDER, `${jobId}.json`);
-    
-    try {
-      const data = await readFile(resultFile, 'utf8');
-      const result = JSON.parse(data);
-      res.json(result);
-    } catch (err) {
-      if (err.code === 'ENOENT') {
-        res.json({ 
-          status: 'processing', 
-          job_id: jobId,
-          message: 'Job is still processing' 
-        });
-      } else {
-        throw err;
-      }
+    // Use consistent field name - check both possibilities
+    const job = await Job.findOne({ 
+      $or: [
+        { jobId: req.params.jobId },
+        { job_id: req.params.jobId }
+      ]
+    });
+
+    if (!job) {
+      return res.status(404).json({ 
+        status: 'error', 
+        message: 'Job not found' 
+      });
     }
+
+    // Return structured response
+    const response = {
+      jobId: job.jobId || job.job_id,
+      status: job.status,
+      originalFilename: job.original_filename,
+      createdAt: job.createdAt || job.created_at,
+      processedAt: job.processed_at,
+      resultJsonUrl: job.resultJsonUrl || job.result_json_url,
+      resultDocxUrl: job.resultDocxUrl || job.result_docx_url,
+      error: job.error
+    };
+
+    res.json(response);
+
   } catch (error) {
     logger.error('Status check error:', error);
     res.status(500).json({ 
@@ -181,6 +403,124 @@ app.get('/api/v1/status/:jobId', async (req, res) => {
     });
   }
 });
+
+// ✅ Updated download endpoint
+app.get('/api/v1/download/:jobId', async (req, res) => {
+  try {
+    const { jobId } = req.params;
+    const { format = 'json' } = req.query;
+
+    // Find job with consistent field names
+    const job = await Job.findOne({ 
+      $or: [
+        { jobId: jobId },
+        { job_id: jobId }
+      ]
+    });
+
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found' });
+    }
+
+    if (job.status !== 'completed') {
+      return res.status(400).json({ 
+        error: 'Job not completed yet', 
+        currentStatus: job.status 
+      });
+    }
+
+    // ✅ Handle DOCX download
+    if (['docx', 'word'].includes(format.toLowerCase())) {
+      const docxUrl = job.resultDocxUrl || job.result_docx_url;
+      
+      if (docxUrl) {
+        logger.info(`📄 Redirecting to DOCX: ${docxUrl}`);
+        return res.redirect(docxUrl);
+      } else {
+        return res.status(404).json({ 
+          error: 'DOCX file not available for this job' 
+        });
+      }
+    }
+
+    // ✅ Handle JSON download (default)
+    const jsonUrl = job.resultJsonUrl || job.result_json_url;
+    
+    if (jsonUrl) {
+      logger.info(`📄 Redirecting to JSON: ${jsonUrl}`);
+      return res.redirect(jsonUrl);
+    } else {
+      return res.status(404).json({ 
+        error: 'Results not available for this job' 
+      });
+    }
+
+  } catch (error) {
+    logger.error(`Download error: ${error.message}`, { error });
+    res.status(500).json({ 
+      error: 'Failed to process download',
+      details: process.env.NODE_ENV === 'development' ? error.message : undefined
+    });
+  }
+});
+
+// ✅ Optional: Add endpoint to delete job and its Cloudinary files
+app.delete('/api/v1/jobs/:jobId', async (req, res) => {
+  try {
+    const job = await Job.findOne({ jobId: req.params.jobId });
+
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found' });
+    }
+
+    // Note: Since we're not storing public IDs in this schema,
+    // you'd need to extract them from the URLs or modify schema to include them
+    // For now, just delete the database record
+    
+    // Delete job from database
+    await Job.deleteOne({ _id: job._id });
+
+    res.json({ 
+      message: 'Job deleted successfully',
+      jobId: job.jobId
+    });
+
+  } catch (error) {
+    logger.error('Delete job error:', error);
+    res.status(500).json({ 
+      error: 'Failed to delete job',
+      details: process.env.NODE_ENV === 'development' ? error.message : undefined
+    });
+  }
+});
+
+
+
+
+
+
+
+// Status check endpoint
+// Status check endpoint
+app.get('/api/v1/status/:jobId', async (req, res) => {
+  try {
+    const job = await Job.findOne({ job_id: req.params.jobId });
+
+    if (!job) {
+      return res.status(404).json({ status: 'error', message: 'Job not found' });
+    }
+
+    res.json(job);
+
+  } catch (error) {
+    logger.error('Status check error:', error);
+    res.status(500).json({ 
+      status: 'error',
+      error: error.message || 'Internal server error' 
+    });
+  }
+});
+
 
 // Download endpoint
 // Add this text cleaning function at the top of your file
@@ -246,22 +586,33 @@ function cleanArabicText(text) {
 }
 
 // Your existing download endpoint with text cleaning
+
+// Download endpoint
 app.get('/api/v1/download/:jobId', async (req, res) => {
   try {
     const { jobId } = req.params;
     const { format = 'json' } = req.query;
-    const resultFile = path.join(UPLOAD_FOLDER, `${jobId}.json`);
 
-    if (!fs.existsSync(resultFile)) {
-      return res.status(404).json({ error: 'File not found' });
+    const job = await Job.findOne({ job_id: jobId });
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found' });
     }
 
-    const data = JSON.parse(await readFile(resultFile, 'utf8'));
+    if (job.status !== 'completed') {
+      return res.status(400).json({ error: 'Job not completed yet' });
+    }
 
+    // ✅ If user asks for DOCX
     if (['docx', 'word'].includes(format.toLowerCase())) {
+      // If we already uploaded a DOCX to Cloudinary, just redirect
+      if (job.result_docx_url) {
+        return res.redirect(job.result_docx_url);
+      }
+
+      // Otherwise: generate DOCX on the fly
+      const data = await fetch(job.result_json_url).then(r => r.json());
       const doc = officegen('docx');
 
-      // ✅ Proper error handler for officegen
       doc.on('error', (err) => {
         console.error('❌ Error creating Word file:', err);
         if (!res.headersSent) {
@@ -274,41 +625,28 @@ app.get('/api/v1/download/:jobId', async (req, res) => {
           if (pageData.has_text && pageData.text) {
             const pObj = doc.createP();
             
-            // Add page header
-            pObj.addText(`--- Page ${pageData.page_number || pageData.page || idx + 1} ---`, { 
-              bold: true, 
-              font_size: 14, 
-              font_face: 'Arial'
+            // Page header
+            pObj.addText(`--- Page ${pageData.page_number || idx + 1} ---`, { 
+              bold: true, font_size: 14, font_face: 'Arial'
             });
-            pObj.addLineBreak();
-            pObj.addLineBreak();
+            pObj.addLineBreak(); pObj.addLineBreak();
 
-            // Clean the text before adding it to the document
+            // Clean + add text
             const cleanedText = cleanArabicText(pageData.text);
-            
             if (cleanedText.trim()) {
-              // Split into lines and add each line
               cleanedText.split('\n').forEach(line => {
-                const trimmedLine = line.trim();
-                if (trimmedLine) {
-                  pObj.addText(trimmedLine, { 
-                    font_size: 12, 
-                    font_face: 'Arial'
-                  });
+                if (line.trim()) {
+                  pObj.addText(line.trim(), { font_size: 12, font_face: 'Arial' });
                   pObj.addLineBreak();
                 }
               });
             } else {
-              // If no clean text remains, show a message
               pObj.addText('(لم يتم العثور على نص واضح في هذه الصفحة)', { 
-                font_size: 12, 
-                font_face: 'Arial',
-                color: 'gray'
+                font_size: 12, font_face: 'Arial', color: 'gray'
               });
               pObj.addLineBreak();
             }
 
-            // Add page break between pages (except for last page)
             if (idx < data.results.length - 1) {
               doc.putPageBreak();
             }
@@ -316,37 +654,48 @@ app.get('/api/v1/download/:jobId', async (req, res) => {
         });
       }
 
-      res.setHeader(
-        'Content-Type',
-        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-      );
-      res.setHeader(
-        'Content-Disposition',
-        `attachment; filename="${jobId}.docx"`
-      );
+      // Save locally first
+      const tempFile = path.join(UPLOAD_FOLDER, `${jobId}.docx`);
+      const out = fs.createWriteStream(tempFile);
 
-      // ✅ Generate docx and stream to response
-      doc.generate(res, {
-        finalize: () => console.log('✅ Word file created successfully'),
-        error: (err) => console.error('❌ Error during generation:', err)
+      out.on('close', async () => {
+        try {
+          // ✅ Upload to Cloudinary
+          const uploadedDocx = await uploadFile(tempFile);
+
+          // Save URL in MongoDB
+          job.result_docx_url = uploadedDocx.secure_url;
+          await job.save();
+
+          // Cleanup local temp file
+          await fs.promises.unlink(tempFile).catch(() => {});
+
+          // Redirect to Cloudinary URL
+          res.redirect(uploadedDocx.secure_url);
+        } catch (err) {
+          logger.error("Error uploading DOCX to Cloudinary:", err);
+          res.status(500).json({ error: 'Failed to upload docx', details: err.message });
+        }
       });
 
-      return; // stop here, don't fall through
+      doc.generate(out);
+      return; // prevent fallthrough
     }
 
-    // fallback: serve raw JSON
-    res.json(data);
+    // ✅ Default: return JSON result URL (from Cloudinary)
+    return res.redirect(job.result_json_url);
 
   } catch (error) {
     logger.error(`Download error: ${error.message}`, { error });
     if (!res.headersSent) {
-      res.status(500).json({
+      res.status(500).json({ 
         error: 'Failed to process download',
         details: process.env.NODE_ENV === 'development' ? error.message : undefined
       });
     }
   }
 });
+
 
 // Error handling middleware
 app.use((err, req, res, next) => {
@@ -358,6 +707,21 @@ app.use((err, req, res, next) => {
       : err.message 
   });
 });
+
+
+
+const mongoose = require('mongoose');
+
+mongoose.connect(process.env.MONGO_URI, {
+  useNewUrlParser: true,
+  useUnifiedTopology: true
+}).then(() => {
+  logger.info("✅ Connected to MongoDB");
+}).catch(err => {
+  logger.error("❌ MongoDB connection error:", err);
+});
+
+
 
 // Start server
 const startServer = async () => {
@@ -397,15 +761,16 @@ const startServer = async () => {
   }
 };
 
-// Run server only if this file is executed directly (local dev)
+const frontendPath = path.join(__dirname, "../../frontend/build");
+app.use(express.static(frontendPath));
+
+app.get("*", (req, res) => {
+  res.sendFile(path.join(frontendPath, "index.html"));
+});
+
+// ✅ Then your server start logic
 if (require.main === module) {
   startServer();
 }
 
-// Export app for serverless
 module.exports = app;
-
-
-startServer();
-
-module.exports = app; // For testing
