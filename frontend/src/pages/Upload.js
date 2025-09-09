@@ -48,6 +48,8 @@ const Upload = () => {
     multiple: false,
   });
 
+// Add this debugging version to your Upload.js handleUpload function:
+
   const handleUpload = async () => {
     if (!file) {
       setError(t('upload.errors.noFileSelected'));
@@ -60,25 +62,40 @@ const Upload = () => {
     try {
       const formData = new FormData();
       formData.append('file', file);
+      formData.append('original_filename_utf8', encodeURIComponent(file.name)); 
+
+
+      console.log('🔄 Starting upload...'); // Debug log
 
       const response = await uploadFile(formData);
       
-      if (response.job_id) {
+      console.log('📨 Upload response received:', response); // Debug log
+
+      const data = response.data ? response.data : response; // Axios vs fetch
+
+      console.log('📦 Parsed response data:', data);
+      // 🔧 FIX: Check for job_id (backend sends this)
+      if (data.job_id) {
+        console.log('✅ Job ID found:', data.job_id); // Debug log
+        
         // Add to job history
         addJob({
-          id: response.job_id,
-          filename: file.name,
+          id: data.job_id,  // Use job_id from response
+          filename: data.originalFilename || file.name,
           status: 'processing',
           timestamp: new Date().toISOString(),
         });
 
+        console.log(`🚀 Navigating to: /results/${response.job_id}`); // Debug log
+
         // Navigate to results page
         navigate(`/results/${response.job_id}`);
       } else {
+        console.error('❌ No job_id in response:', response); // Debug log
         throw new Error('No job ID returned from server');
       }
     } catch (err) {
-      console.error('Upload error:', err);
+      console.error('❌ Upload error:', err);
       setError(err.response?.data?.detail || t('upload.errors.uploadFailed'));
     } finally {
       setIsUploading(false);

@@ -19,11 +19,6 @@ import {
   CardHeader,
   Avatar,
   Snackbar,
-/*   List,
-  ListItem,
-  ListItemText,
-  ListItemIcon,
-  Chip, */
 } from '@mui/material';
 import {
   ArrowBack as BackIcon,
@@ -36,7 +31,7 @@ import {
   ContentCopy as CopyIcon,
 } from '@mui/icons-material';
 import { format } from 'date-fns';
-import { getJobStatus, openJsonResult, downloadWordResult } from '../services/api';
+import { getJobStatus, downloadWordResult } from '../services/api';
 import { useJob } from '../contexts/JobContext';
 
 const Results = () => {
@@ -96,27 +91,49 @@ const Results = () => {
     setActiveTab(newValue);
   };
 
-  const handleDownload = async (format = 'txt') => {
+  const handleDownload = async (format = 'json') => {
     try {
       setDownloadLoading(true);
-      setError(null); // Clear any previous errors
+      setError(null);
       
-      await downloadWordResult(jobId, format);
+      console.log(`Downloading in format: ${format}`);
       
-      // Show success message for JSON view (txt format)
-      if (format === 'txt') {
-        // JSON will open in new tab, no additional feedback needed
+      let downloadUrl;
+      
+      // Get the direct URL from job data
+      if (['docx', 'word', 'pdf'].includes(format.toLowerCase())) {
+        downloadUrl = job.docxUrl;
+        if (!downloadUrl) {
+          setError(t('results.errors.downloadFailed') + ': DOCX file not available');
+          return;
+        }
+      } else {
+        downloadUrl = job.resultUrl;
+        if (!downloadUrl) {
+          setError(t('results.errors.downloadFailed') + ': JSON file not available');
+          return;
+        }
       }
+      
+      // Create direct download link
+      const link = document.createElement('a');
+      link.href = downloadUrl;
+      link.style.display = 'none';
+      link.target = '_blank';
+      // Optional: Add download attribute to suggest filename
+      if (format === 'docx') {
+        link.download = `${job.originalFilename || 'document'}.docx`;
+      } else {
+        link.download = `${job.originalFilename || 'document'}_results.json`;
+      }
+      
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      
     } catch (err) {
       console.error('Download failed:', err);
-      // Handle different types of errors
-      let errorMessage = t('results.errors.downloadFailed');
-      
-      if (err.message) {
-        errorMessage = `${t('results.errors.downloadFailed')}: ${err.message}`;
-      }
-      
-      setError(errorMessage);
+      setError(t('results.errors.downloadFailed'));
     } finally {
       setDownloadLoading(false);
     }
@@ -222,7 +239,7 @@ const Results = () => {
                   <Button
                     variant="outlined"
                     startIcon={<DownloadIcon />}
-                    onClick={() => handleDownload('txt')}
+                    onClick={() => handleDownload('json')}
                     disabled={downloadLoading}
                     sx={{ mr: 1 }}
                   >
@@ -234,7 +251,7 @@ const Results = () => {
                   <Button
                     variant="outlined"
                     startIcon={<DownloadIcon />}
-                    onClick={() => handleDownload('pdf')}
+                    onClick={() => handleDownload('docx')}
                     disabled={downloadLoading}
                   >
                     {downloadLoading ? (
